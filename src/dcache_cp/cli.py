@@ -95,6 +95,11 @@ DEFAULT_STAGE_BATCH_BYTES = 5 * 1024 ** 4  # 5 TiB staged at a time
 DEFAULT_STAGE_FALLBACK_WORKERS = 4  # concurrent WebDAV range reads when ada staging fails
 DEFAULT_STAGE_FALLBACK_MAX_TIME = 1  # seconds to wait for the 1-byte WebDAV priming read
 DEFAULT_PROGRESS_FILE_OVERHEAD = 5 * 1024 * 1024  # weighted progress penalty per file
+# rclone's (Go) TLS client aborts a single WebDAV PUT once ~2**37 bytes have crossed one
+# connection ("local error: tls: unexpected message", raised only after the whole file was
+# sent; seen with rclone v1.75 against SURF dCache). Uploads at or above this size go
+# through curl (OpenSSL) instead. Override with DCACHE_CP_CURL_UPLOAD_BYTES (0 disables).
+DEFAULT_CURL_UPLOAD_BYTES = 100 * 1024 ** 3
 MACAROON_DIR = Path("~/macaroons").expanduser()
 
 _ADA_URL = (
@@ -434,6 +439,28 @@ def load_rclone_config(path: Path) -> configparser.ConfigParser:
     if not parser.sections():
         raise ValueError(f"rclone config has no remotes: {resolved}")
     return parser
+
+
+def _curl_upload_threshold() -> int:
+    raw = os.environ.get("DCACHE_CP_CURL_UPLOAD_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_CURL_UPLOAD_BYTES
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        raise ValueError(f"DCACHE_CP_CURL_UPLOAD_BYTES must be an integer byte count: {raw!r}") from None
+
+
+def _rclone_duration_seconds(value: str) -> int:
+    """Convert an rclone duration such as '300m', '1h30m' or '45s' to whole seconds."""
+    text = str(value).strip()
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return max(int(float(text)), 1)
+    units = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", text)
+    if not parts or "".join(n + u for n, u in parts) != text:
+        raise ValueError(f"unsupported duration: {value!r}")
+    return max(int(sum(float(n) * units[u] for n, u in parts)), 1)
 
 
 def resolve_remote_name(parser: configparser.ConfigParser, requested: str | None) -> str:
@@ -3325,7 +3352,9 @@ class Transferer:
                 if preserve_temporary:
                     raise RuntimeError(f"promotion/verification failed for {rel}; source retained; "
                                        f"check {self.remote}:{temporary} and {self.remote}:{remote_path}: {exc}") from exc
-                LOG.warning("transfer failed %s: %s (attempt %d/%d)", rel, exc, attempt + 1, self.max_retries + 1)
+                detail = (getattr(exc, "stderr", None) or "").strip().splitlines()[-1:]
+                LOG.warning("transfer failed %s: %s%s (attempt %d/%d)", rel, exc,
+                            f" [{detail[0]}]" if detail else "", attempt + 1, self.max_retries + 1)
             finally:
                 if not preserve_temporary and not promoted:
                     try:
@@ -3732,8 +3761,53 @@ class Transferer:
             self._seen_dirs.add(remote_dir)
 
     def _rclone_copyto(self, src: str, dst: str):
+        prefix = f"{self.remote}:"
+        if dst.startswith(prefix) and not src.startswith(prefix):
+            threshold = _curl_upload_threshold()
+            if threshold and Path(src).stat().st_size >= threshold:
+                self._curl_upload(Path(src), dst[len(prefix):])
+                return
         run_command(["rclone", "--config", str(self.rclone_config), "-v", "--timeout", self.copy_timeout,
                      "--ignore-times", "copyto", src, dst], timeout=None, cancel_event=self.cancel_event)
+
+    def _webdav_endpoint(self) -> tuple[str, str]:
+        """Return (base URL, bearer token) of this WebDAV remote, for direct HTTP transfers."""
+        section = load_rclone_config(self.rclone_config)[self.remote]
+        url = section.get("url", "").strip()
+        if section.get("type", "").strip() != "webdav" or not url:
+            raise RuntimeError(f"remote {self.remote!r} is not a WebDAV remote with a url; "
+                               "cannot upload large files with curl")
+        return url, _resolve_bearer_token(section, cancel_event=self.cancel_event)
+
+    def _curl_upload(self, local_path: Path, remote_path: str) -> None:
+        """PUT one large file with curl (see DEFAULT_CURL_UPLOAD_BYTES for why).
+
+        The caller verifies the Adler-32 and promotes the temporary path exactly as for rclone.
+        """
+        if not shutil.which("curl"):
+            raise RuntimeError("curl is required to upload files of this size but was not found")
+        base, token = self._webdav_endpoint()
+        parts = [urllib.parse.quote(part, safe="") for part in remote_path.strip("/").split("/") if part]
+        url = base.rstrip("/") + "/" + "/".join(parts)
+        size = local_path.stat().st_size
+        LOG.info("uploading %s (%d bytes) with curl: rclone TLS fails on single uploads this large",
+                 local_path.name, size)
+        # The token goes in a private header file so it never appears in the process list.
+        with named_tempfile(prefix="dcache-cp-curl-", suffix=".hdr", mode="w") as hdr:
+            os.chmod(hdr.name, 0o600)
+            hdr.write(f"Authorization: Bearer {token}\n")
+            hdr.flush()
+            result = run_command(
+                ["curl", "--silent", "--show-error", "--fail", "--location",
+                 "--header", f"@{hdr.name}", "--upload-file", str(local_path),
+                 # same semantics as rclone --timeout: abort only when the transfer stalls
+                 "--speed-limit", "1", "--speed-time", str(_rclone_duration_seconds(self.copy_timeout)),
+                 "--output", os.devnull, "--write-out", "%{http_code} %{size_upload}", url],
+                timeout=None, cancel_event=self.cancel_event, secrets=(token,))
+        code, _, uploaded = result.stdout.strip().partition(" ")
+        if code not in ("200", "201", "204") or uploaded != str(size):
+            raise RuntimeError(f"curl upload of {local_path.name} incomplete: HTTP {code}, "
+                               f"{uploaded} of {size} bytes sent")
 
     def _rclone_moveto(self, src: str, dst: str):
         # Let WebDAV's MOVE Overwrite:T replace the target. With a checked

@@ -14,6 +14,7 @@ Tools for working with dCache:
 - Python ≥ 3.10
 - [`rclone`](https://rclone.org/) configured with a dCache WebDAV remote
 - [`ada`](https://github.com/sara-nl/SpiderScripts) (SURF's dCache API tool) for checksums and staging
+- `curl` for uploads of very large files (see *Upload flow*)
 
 ## Installation
 
@@ -122,9 +123,18 @@ When `dcache_cp` resolves `~/macaroons/dcache.conf`, it also checks for
 2. For each file (parallel, `--workers` threads):
    - Skip if remote checksum already matches (`--no-skip-verified` to disable)
    - Copy to a unique temporary remote file using `rclone copyto --ignore-times`
+     (files of 100 GiB or more are sent with `curl` instead, see below)
    - Verify Adler-32 and confirm the local source is unchanged
    - Promote the verified temporary copy with `rclone moveto --ignore-times --no-check-dest`
    - Retry failed copies or verification (up to `--max-retries`)
+
+**Large files.** rclone's TLS client aborts a single WebDAV upload once about
+2^37 bytes (128 GiB) have crossed one connection: the whole file is sent, then the
+transfer fails with `local error: tls: unexpected message`, on every retry. Files
+of at least 100 GiB are therefore uploaded with `curl` (OpenSSL), with the bearer
+token passed in a private header file rather than on the command line. Checksum
+verification and promotion are unchanged. Set `DCACHE_CP_CURL_UPLOAD_BYTES` to
+change the threshold, or to `0` to always use rclone.
 
 Existing destinations survive copy and verification failures. Cleanup removes
 only the temporary copy. If upload promotion fails, any remaining verified
