@@ -152,6 +152,13 @@ class NamespaceXattrClient:
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"{method} {url} returned non-JSON data: {body[:400]}") from exc
 
+    def get_checksums(self, remote_path: str) -> dict[str, str]:
+        """Return {TYPE: value} for a file, e.g. {"ADLER32": "9594c65e"}; {} if not yet computed."""
+        encoded = encode_namespace_path(remote_path)
+        data = self._request("GET", f"namespace/{encoded}", params={"checksum": "true"})
+        return {str(c.get("type", "")).upper(): str(c.get("value", ""))
+                for c in (data.get("checksums") or []) if c.get("value")}
+
     def list_xattrs(self, remote_path: str) -> dict[str, str]:
         encoded = encode_namespace_path(remote_path)
         data = self._request("GET", f"namespace/{encoded}", params={"xattr": "true"})

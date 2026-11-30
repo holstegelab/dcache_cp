@@ -210,23 +210,26 @@ _rclone_error: RuntimeError | None = None  # remembered so workers don't retry t
 
 
 def _fetch_url(url: str, timeout: float = 60) -> bytes:
-    """GET a URL. Python's CA bundle is often missing (relocated conda envs,
-    python.org builds on macOS), so fall back to certifi, then to curl."""
+    """GET a public URL. Python's CA bundle is often missing (relocated conda envs,
+    python.org builds on macOS), so fall back to certifi, then to curl. A custom
+    User-Agent is sent because some sites (downloads.rclone.org) answer 403 to
+    the default ``Python-urllib/x.y``."""
     import ssl
+    headers = {"User-Agent": f"dcache_cp/{__version__}"}
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
             return resp.read()
     except urllib.error.URLError as exc:
-        if not isinstance(getattr(exc, "reason", None), ssl.SSLError):
-            raise
         first_error = exc
-    try:
-        import certifi
-        ctx = ssl.create_default_context(cafile=certifi.where())
-        with urllib.request.urlopen(url, timeout=timeout, context=ctx) as resp:
-            return resp.read()
-    except (ImportError, urllib.error.URLError):
-        pass
+    if isinstance(getattr(first_error, "reason", None), ssl.SSLError):
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                        timeout=timeout, context=ctx) as resp:
+                return resp.read()
+        except (ImportError, urllib.error.URLError):
+            pass
     if shutil.which("curl"):
         proc = subprocess.run(["curl", "-fsSL", "--max-time", str(int(timeout)), url],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
@@ -3330,10 +3333,14 @@ class Transferer:
         checksum_timeout: int = DEFAULT_CHECKSUM_TIMEOUT,
         skip_verified: bool = True,
         delete_source: bool = False,
+        checksum_client: NamespaceXattrClient | None = None,
     ):
         self.rclone_config = Path(rclone_config).expanduser()
         self.remote = remote
         self.ada_cmd = ada_cmd
+        # When set, checksums come from the dCache REST API directly (pure Python),
+        # so uploads need no ada (and thus no bash/jq) at all.
+        self.checksum_client = checksum_client
         self.api = api
         self.max_retries = max_retries
         self.retry_wait = retry_wait
@@ -3839,8 +3846,51 @@ class Transferer:
                 "size": size, "local_adler": local_adler, "remote_adler": remote_adler,
                 "attempt": attempt, "skipped": skipped}
 
+    def _remote_adler_rest(self, remote_path: str) -> str:
+        """Fetch the remote Adler-32 from the dCache REST API (same retry policy as ada)."""
+        assert self.checksum_client is not None
+        deadline = time.monotonic() + self.checksum_timeout
+        attempt = 0
+        path = "/" + remote_path.strip("/")
+
+        def backoff(cap: int, base: int = 2) -> bool:
+            nonlocal attempt
+            wait = min(base * 2 ** attempt, cap)
+            if time.monotonic() + wait >= deadline:
+                return False
+            if self.cancel_event.wait(wait):
+                raise TransferCancelled("transfer cancelled")
+            attempt += 1
+            return True
+
+        while True:
+            self._check_cancelled()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"checksum deadline exceeded for {remote_path}")
+            try:
+                checksums = self.checksum_client.get_checksums(path)
+            except NamespaceXattrError as exc:
+                if exc.status == 404:
+                    raise FileNotFoundError(f"remote path not found for checksum lookup: {remote_path}") from None
+                if (exc.status == 429 or exc.status >= 500) and backoff(60):
+                    LOG.debug("checksum lookup HTTP %d for %s, retrying", exc.status, remote_path)
+                    continue
+                raise RuntimeError(f"checksum unavailable for {remote_path}: HTTP {exc.status}") from exc
+            except (RuntimeError, OSError) as exc:  # transport errors (URLError is wrapped in RuntimeError)
+                if backoff(30):
+                    LOG.warning("checksum lookup transport failure for %s, retrying: %s", remote_path, exc)
+                    continue
+                raise RuntimeError(f"checksum unavailable for {remote_path}: {exc}") from exc
+            adler = checksums.get("ADLER32")
+            if adler:
+                return adler.strip().lower()
+            # dCache computes checksums asynchronously; poll with backoff (5 s … 5 min).
+            if not backoff(300, base=5):
+                raise RuntimeError(f"checksum not available for {remote_path} "
+                                   f"after {self.checksum_timeout - (deadline - time.monotonic()):.0f}s")
+
     def _remote_adler(self, remote_path: str) -> str:
-        """Fetch the remote Adler-32 via ada --checksum.
+        """Fetch the remote Adler-32 via the REST API when available, else ada --checksum.
 
         Retries within self.checksum_timeout seconds on:
                 - Missing remote path: raises FileNotFoundError immediately
@@ -3850,6 +3900,8 @@ class Transferer:
           backoff grows to 5 min then stays there
         Any other non-zero exit raises immediately.
         """
+        if self.checksum_client is not None:
+            return self._remote_adler_rest(remote_path)
         deadline = time.monotonic() + self.checksum_timeout
         attempt = 0
         while True:
@@ -5289,7 +5341,19 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
     if direction == "download" and not args.no_stage and args.no_destage:
         _validate_retained_stage_limits(planned_entries, args.stage_batch, args.stage_batch_bytes)
 
-    args.ada = args.ada or _default_ada()
+    # Checksums via the dCache REST API (pure Python) unless ada was chosen
+    # explicitly (--ada / $ADA) or DCACHE_CP_CHECKSUM=ada.
+    checksum_client: NamespaceXattrClient | None = None
+    if (api and not args.ada and not os.environ.get("ADA")
+            and os.environ.get("DCACHE_CP_CHECKSUM", "rest").lower() != "ada"):
+        try:
+            checksum_client = NamespaceXattrClient(api, extract_bearer_token(config[remote], rclone_config))
+        except Exception as exc:  # no usable token: fall back to ada
+            LOG.debug("REST checksum lookup unavailable, using ada: %s", exc)
+
+    # ada (bash + curl + jq) is only fetched when something will run it.
+    if checksum_client is None or direction == "download":
+        args.ada = args.ada or _default_ada()
 
     # ---- Transferer ----
     transferer = Transferer(
@@ -5297,6 +5361,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
         api=api, max_retries=args.max_retries, retry_wait=args.retry_wait,
         copy_timeout=args.copy_timeout, checksum_timeout=args.checksum_timeout,
         skip_verified=args.skip_verified, delete_source=delete_source,
+        checksum_client=checksum_client,
     )
 
     pre_skipped_entries: list[dict] = []
@@ -5315,7 +5380,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
     quota_poller: _QuotaPoller | None = None
     quota_pool = args.quota_pool or resolve_pool_for_config(rclone_config)
     if quota_pool:
-        quota = QuotaTracker(args.ada, rclone_config, api, quota_pool, remote=remote)
+        quota = QuotaTracker(args.ada or _default_ada(), rclone_config, api, quota_pool, remote=remote)
         quota_poller = _QuotaPoller(quota)
         quota_poller.start()
 
@@ -5410,6 +5475,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
             checksum_timeout=args.checksum_timeout,
             skip_verified=False,
             delete_source=False,
+            checksum_client=checksum_client,
         )
     if direction == "download" and download_bundle_entries and delete_source:
         try:
@@ -5428,6 +5494,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
             checksum_timeout=args.checksum_timeout,
             skip_verified=args.skip_verified,
             delete_source=False,
+            checksum_client=checksum_client,
         )
 
         def _download_bundle_result_handler(entry: dict, result: dict) -> None:

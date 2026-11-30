@@ -11,20 +11,24 @@ Tools for working with dCache:
 
 ## Requirements
 
-- Python ≥ 3.10
+- Python ≥ 3.9 (standard library only; `certifi` is used if present)
 - `curl` (uploads of very large files, see *Upload flow*; also a download fallback)
 - An rclone WebDAV config for the dCache remote (typically a macaroon `.conf`)
 
-`rclone` and [`ada`](https://github.com/sara-nl/SpiderScripts) (SURF's dCache API
-tool, for checksums and staging) are fetched automatically when needed:
+That is all an **upload** (and `dcache_ls`) needs: checksums and listings are read
+from the dCache REST API in Python, and rclone is downloaded automatically.
+[`ada`](https://github.com/sara-nl/SpiderScripts) (SURF's dCache API tool, a bash
+script that needs `curl` and `jq`) is only fetched and used for **downloads**
+(tape staging), `--quota-pool`, or when chosen explicitly with `--ada`, `$ADA`
+or `DCACHE_CP_CHECKSUM=ada`.
 
 - **rclone**: uses `$DCACHE_CP_RCLONE`, else `rclone` on `PATH`, else a cached copy in
   `~/.local/share/dcache_cp/rclone`. If none exists, the current official release
   for your platform (Linux/macOS, amd64/arm64) is downloaded from
   `downloads.rclone.org`, verified against its `SHA256SUMS`, and cached. If that
   fails, the tool stops before transferring anything and tells you how to install rclone.
-- **ada**: uses `$ADA`, else a copy cached in `~/.local/share/dcache_cp/ada` that is
-  refreshed from GitHub at most once per day.
+- **ada** (only when needed, see above): uses `$ADA`, else a copy cached in
+  `~/.local/share/dcache_cp/ada` that is refreshed from GitHub at most once per day.
 
 Downloads fall back to the `certifi` CA bundle (and then to `curl`) when
 Python's own certificate store is missing, as happens with relocated conda
@@ -47,6 +51,17 @@ pip install git+https://github.com/holstegelab/dcache_cp.git
 ```
 
 This installs the `dcache_cp`, `dcache_mv`, and `dcache_ls` commands.
+
+On a minimal server without git or pip, run it straight from the source archive
+(no build step, no third-party packages):
+
+```bash
+curl -L -o dcache_cp.tar.gz https://github.com/holstegelab/dcache_cp/archive/refs/heads/main.tar.gz
+tar xzf dcache_cp.tar.gz
+export PYTHONPATH=$PWD/dcache_cp-main/src
+python3 -m dcache_cp.cli --help      # = dcache_cp
+python3 -m dcache_cp.ls  --help      # = dcache_ls
+```
 
 ### Uploading with a macaroon you received
 
@@ -399,6 +414,7 @@ options:
 | `RCLONE_CONFIG` | Default rclone config path |
 | `RCLONE_REMOTE` | Default remote name |
 | `ADA` | Path to ada executable |
+| `DCACHE_CP_CHECKSUM` | `ada` to use ada instead of the built-in REST client for checksums/listing |
 | `DCACHE_CP_RCLONE` | Path to rclone executable (skips PATH lookup and auto-download) |
 | `DCACHE_CP_CURL_UPLOAD_BYTES` | Size at or above which uploads use curl (default 100 GiB; 0 disables) |
 | `DCACHE_API` / `ADA_API` | dCache API URL |

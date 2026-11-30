@@ -99,6 +99,53 @@ class PlanUploadSymlinkTests(unittest.TestCase):
             cli.plan_upload(self.up, "/", True, move=True)
 
 
+class RestChecksumTests(unittest.TestCase):
+    """Uploads read checksums from the REST API, so ada (bash + jq) is not needed."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        conf = Path(self.tmp.name) / "r.conf"
+        conf.write_text("[r]\ntype = webdav\nurl = https://example.invalid/\nbearer_token = T\n")
+        self.client = mock.Mock()
+        self.t = cli.Transferer(rclone_config=conf, remote="r", ada_cmd="ada-must-not-run", api="https://x/api/v1",
+                                max_retries=0, retry_wait=0, copy_timeout="1m", checksum_timeout=3600,
+                                checksum_client=self.client)
+        self.t.cancel_event = mock.Mock(wait=mock.Mock(return_value=False),  # no real sleeping
+                                        is_set=mock.Mock(return_value=False))
+        p = mock.patch.object(cli, "run_ada", side_effect=AssertionError("ada used"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_returns_lowercase_adler(self) -> None:
+        self.client.get_checksums.return_value = {"ADLER32": "9594C65E"}
+        self.assertEqual(self.t._remote_adler("a/b.cram"), "9594c65e")
+        self.client.get_checksums.assert_called_with("/a/b.cram")
+
+    def test_polls_until_checksum_computed(self) -> None:
+        self.client.get_checksums.side_effect = [{}, {}, {"ADLER32": "0000abcd"}]
+        self.assertEqual(self.t._remote_adler("f"), "0000abcd")
+
+    def test_missing_path(self) -> None:
+        self.client.get_checksums.side_effect = cli.NamespaceXattrError("GET", "u", 404, "")
+        with self.assertRaises(FileNotFoundError):
+            self.t._remote_adler("f")
+
+    def test_rate_limit_and_transport_errors_are_retried(self) -> None:
+        self.client.get_checksums.side_effect = [cli.NamespaceXattrError("GET", "u", 429, ""),
+                                                 RuntimeError("GET u failed: timed out"),
+                                                 {"ADLER32": "1"}]
+        self.assertEqual(self.t._remote_adler("f"), "1")
+
+    def test_forbidden_is_not_retried(self) -> None:
+        self.client.get_checksums.side_effect = cli.NamespaceXattrError("GET", "u", 403, "")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+            self.t._remote_adler("f")
+        self.assertEqual(self.client.get_checksums.call_count, 1)
+
+
 class RcloneBinTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

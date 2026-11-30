@@ -44,7 +44,13 @@ from .cli import (
     run_command,
     run_ada,
 )
-from .xattrs import NamespaceXattrClient, NamespaceXattrError, extract_bearer_token
+from .xattrs import NamespaceXattrClient, NamespaceXattrError, encode_namespace_path, extract_bearer_token
+
+# When set (the default), --stat/--checksum go straight to the dCache REST API in
+# Python, so dcache_ls needs no ada (bash + curl + jq). Same query as `ada --stat`.
+_REST_CLIENT: NamespaceXattrClient | None = None
+_STAT_PARAMS = {k: "true" for k in ("children", "locality", "locations", "qos",
+                                    "xattr", "labels", "checksum", "optional")}
 
 # ---------------------------------------------------------------------------
 # ANSI colors  (reuse pattern from cli.py, but keyed on stdout for ls)
@@ -770,6 +776,14 @@ def _render_short(rows: list[_Row]):
 # ---------------------------------------------------------------------------
 
 def _ada_stat(ada_cmd: str, tokenfile: Path, api: str | None, remote_path: str, remote: str | None = None) -> dict:
+    if _REST_CLIENT is not None:
+        path = "/" + remote_path.strip("/")
+        try:
+            return _REST_CLIENT._request("GET", f"namespace/{encode_namespace_path(path)}", params=_STAT_PARAMS)
+        except NamespaceXattrError as exc:
+            if exc.status == 404:
+                raise RuntimeError(f"no such file or directory: {path}") from None
+            raise RuntimeError(f"stat failed for {path}: HTTP {exc.status}") from None
     result = run_ada(ada_cmd, tokenfile, api, ["--stat", "/" + remote_path.strip("/")], remote=remote, check=False)
     if result.returncode != 0:
         raise RuntimeError(
@@ -792,6 +806,11 @@ def _ada_stat(ada_cmd: str, tokenfile: Path, api: str | None, remote_path: str, 
 
 
 def _ada_checksum(ada_cmd: str, tokenfile: Path, api: str | None, remote_path: str, remote: str | None = None) -> str:
+    if _REST_CLIENT is not None:
+        try:
+            return _REST_CLIENT.get_checksums("/" + remote_path.strip("/")).get("ADLER32", "").lower() or "-"
+        except RuntimeError:  # includes NamespaceXattrError
+            return "-"
     result = run_ada(ada_cmd, tokenfile, api, ["--checksum", "/" + remote_path.strip("/")], remote=remote, check=False)
     if result.returncode != 0:
         return "-"
@@ -1029,7 +1048,16 @@ def main() -> int:
     config = load_rclone_config(rclone_config)
     remote = resolve_remote_name(config, args.remote)
     api = resolve_api_url(args.api, config[remote])
-    args.ada = args.ada or _default_ada()
+    global _REST_CLIENT
+    _REST_CLIENT = None
+    if (api and not args.ada and not os.environ.get("ADA")
+            and os.environ.get("DCACHE_CP_CHECKSUM", "rest").lower() != "ada"):
+        try:
+            _REST_CLIENT = NamespaceXattrClient(api, extract_bearer_token(config[remote], rclone_config))
+        except Exception:
+            _REST_CLIENT = None
+    # Only fetch ada when it will actually run ("ada" is a placeholder otherwise).
+    args.ada = args.ada or ("ada" if _REST_CLIENT is not None else _default_ada())
 
     # Defaults: show locality in long mode
     show_locality = args.locality if args.locality is not None else args.long
