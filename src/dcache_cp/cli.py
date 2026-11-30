@@ -1332,6 +1332,50 @@ def _filter_resumed_move_upload_file_list_entries(
 # Transfer planning
 # ---------------------------------------------------------------------------
 
+def _walk_upload_tree(source: Path, *, move: bool = False):
+    """Yield (path, rel) for every regular file under ``source``, in sorted order.
+
+    Unlike ``Path.rglob``, directory symlinks are followed (data is often
+    assembled from batches via links), so nothing is silently left out:
+    a broken symlink or unreadable directory is an error, and a symlink that
+    loops back to one of its own ancestors is rejected. ``move`` refuses
+    directory symlinks, since deleting files through one would remove the
+    shared target data.
+    """
+    import stat as stat_mod
+
+    def walk(directory: Path, rel_prefix: str, ancestors: frozenset):
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except PermissionError as exc:
+            raise ValueError(f"cannot read directory {directory}: permission denied") from exc
+        for entry in entries:
+            path = Path(entry.path)
+            rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+            if entry.is_symlink():
+                try:
+                    st = os.stat(path)  # follows the link
+                except FileNotFoundError:
+                    raise FileNotFoundError(
+                        f"broken symlink: {path} -> {os.readlink(path)}; fix or remove it") from None
+            else:
+                st = entry.stat(follow_symlinks=False)
+            if stat_mod.S_ISDIR(st.st_mode):
+                if entry.is_symlink() and move:
+                    raise ValueError(f"cannot move through a directory symlink: {path}; "
+                                     "use its explicit target path")
+                key = (st.st_dev, st.st_ino)
+                if key in ancestors:
+                    raise ValueError(f"symlink loop: {path} points back to one of its parent directories")
+                yield from walk(path, rel, ancestors | {key})
+            elif stat_mod.S_ISREG(st.st_mode):
+                yield path, rel
+            # sockets, FIFOs, devices: not uploadable, skipped as before
+
+    top = os.stat(source)
+    yield from walk(source, "", frozenset({(top.st_dev, top.st_ino)}))
+
+
 def plan_upload(source: Path, destination: str, recursive: bool,
                 spinner: "_EnumSpinner | None" = None, *, move: bool = False) -> list[dict]:
     """Enumerate local files and map them to remote paths."""
@@ -1363,14 +1407,8 @@ def plan_upload(source: Path, destination: str, recursive: bool,
 
     root = posixpath.join(cleaned, source.name) if dest_is_dir else cleaned
     out: list[dict] = []
-    for path in sorted(source.rglob("*")):
-        if not path.is_file():
-            continue
-        try:
-            resolved = path.resolve(strict=True) if path.is_symlink() else path
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(f"symlink target missing: {path}") from exc
-        rel = str(path.relative_to(source)).replace(os.sep, "/")
+    for path, rel in _walk_upload_tree(source, move=move):
+        resolved = path.resolve(strict=True) if path.is_symlink() else path
         st = resolved.stat()
         out.append({"source": path, "resolved_source": resolved, "rel": rel,
                      "size": st.st_size, "remote_path": posixpath.join(root, rel), "bundle_root": root})

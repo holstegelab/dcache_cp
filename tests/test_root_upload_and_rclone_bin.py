@@ -48,6 +48,57 @@ class PlanUploadRemoteRootTests(unittest.TestCase):
         self.assertEqual(entries[0]["remote_path"], "batch1/x.bin")
 
 
+class PlanUploadSymlinkTests(unittest.TestCase):
+    """Batches assembled via symlinks must be uploaded in full, never silently skipped."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        b = Path(self.tmp.name)
+        (b / "store" / "batch1").mkdir(parents=True)
+        (b / "store" / "batch2" / "sub").mkdir(parents=True)
+        (b / "store" / "batch1" / "f1.cram").write_bytes(b"1")
+        (b / "store" / "batch2" / "sub" / "f2.cram").write_bytes(b"2")
+        (b / "store" / "f3.cram").write_bytes(b"3")
+        self.up = b / "upload"
+        self.up.mkdir()
+        (self.up / "batch1").symlink_to(b / "store" / "batch1", target_is_directory=True)
+        (self.up / "batch2").symlink_to(b / "store" / "batch2", target_is_directory=True)
+        (self.up / "f3.cram").symlink_to(b / "store" / "f3.cram")
+        (self.up / "own.cram").write_bytes(b"4")
+        self.base = b
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_directory_symlinks_are_followed(self) -> None:
+        entries = cli.plan_upload(self.up, "/", True)
+        self.assertEqual(sorted(e["remote_path"] for e in entries), [
+            "upload/batch1/f1.cram", "upload/batch2/sub/f2.cram", "upload/f3.cram", "upload/own.cram"])
+        by_rel = {e["rel"]: e for e in entries}
+        self.assertEqual(Path(by_rel["f3.cram"]["resolved_source"]).read_bytes(), b"3")
+        self.assertEqual(Path(by_rel["batch2/sub/f2.cram"]["resolved_source"]).read_bytes(), b"2")
+
+    def test_broken_symlink_is_an_error(self) -> None:
+        (self.up / "missing.cram").symlink_to(self.base / "store" / "nope.cram")
+        with self.assertRaisesRegex(FileNotFoundError, "broken symlink"):
+            cli.plan_upload(self.up, "/", True)
+
+    def test_symlink_loop_is_rejected(self) -> None:
+        (self.base / "store" / "batch1" / "loop").symlink_to(self.base / "store", target_is_directory=True)
+        (self.up / "store_link").symlink_to(self.base / "store", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink loop"):
+            cli.plan_upload(self.up, "/", True)
+
+    def test_same_directory_linked_twice_is_not_a_loop(self) -> None:
+        (self.up / "batch1_again").symlink_to(self.base / "store" / "batch1", target_is_directory=True)
+        entries = cli.plan_upload(self.up, "/", True)
+        self.assertIn("upload/batch1_again/f1.cram", [e["remote_path"] for e in entries])
+
+    def test_move_refuses_directory_symlinks_inside_tree(self) -> None:
+        with self.assertRaisesRegex(ValueError, "cannot move through a directory symlink"):
+            cli.plan_upload(self.up, "/", True, move=True)
+
+
 class RcloneBinTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

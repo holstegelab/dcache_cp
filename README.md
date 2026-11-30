@@ -162,6 +162,11 @@ When `dcache_cp` resolves `~/macaroons/dcache.conf`, it also checks for
 1. Enumerate local files. A directory source keeps its name under a directory
    destination (`data/` → `remote:/batch1/data/…`). An empty destination
    (`remote:` or `remote:/`) is the remote root and is treated as a directory.
+   Symlinks are followed: a linked file is uploaded under the link's name with the
+   target's content, and a linked directory is descended into (so batches can be
+   assembled with links). A broken symlink, an unreadable directory, or a symlink
+   loop stops the run instead of silently skipping data. `dcache_mv` refuses
+   directory symlinks inside the tree, so it never deletes shared target data.
 2. For each file (parallel, `--workers` threads):
    - Skip if remote checksum already matches (`--no-skip-verified` to disable)
    - Copy to a unique temporary remote file using `rclone copyto --ignore-times`
