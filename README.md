@@ -12,9 +12,23 @@ Tools for working with dCache:
 ## Requirements
 
 - Python ≥ 3.10
-- [`rclone`](https://rclone.org/) configured with a dCache WebDAV remote
-- [`ada`](https://github.com/sara-nl/SpiderScripts) (SURF's dCache API tool) for checksums and staging
-- `curl` for uploads of very large files (see *Upload flow*)
+- `curl` (uploads of very large files, see *Upload flow*; also a download fallback)
+- An rclone WebDAV config for the dCache remote (typically a macaroon `.conf`)
+
+`rclone` and [`ada`](https://github.com/sara-nl/SpiderScripts) (SURF's dCache API
+tool, for checksums and staging) are fetched automatically when needed:
+
+- **rclone**: uses `$DCACHE_CP_RCLONE`, else `rclone` on `PATH`, else a cached copy in
+  `~/.local/share/dcache_cp/rclone`. If none exists, the current official release
+  for your platform (Linux/macOS, amd64/arm64) is downloaded from
+  `downloads.rclone.org`, verified against its `SHA256SUMS`, and cached. If that
+  fails, the tool stops before transferring anything and tells you how to install rclone.
+- **ada**: uses `$ADA`, else a copy cached in `~/.local/share/dcache_cp/ada` that is
+  refreshed from GitHub at most once per day.
+
+Downloads fall back to the `certifi` CA bundle (and then to `curl`) when
+Python's own certificate store is missing, as happens with relocated conda
+environments or python.org builds on macOS.
 
 ## Installation
 
@@ -26,7 +40,31 @@ pip install .
 pip install -e .
 ```
 
+Or straight from GitHub (no clone needed):
+
+```bash
+pip install git+https://github.com/holstegelab/dcache_cp.git
+```
+
 This installs the `dcache_cp`, `dcache_mv`, and `dcache_ls` commands.
+
+### Uploading with a macaroon you received
+
+Collaborators who were sent an upload macaroon (an rclone `.conf` file) can keep
+it anywhere and pass it with `--config`. With a single-section config, any
+prefix works; the remote root (`remote:/`) is the folder the macaroon is
+confined to:
+
+```bash
+dcache_cp --config ./eadb_wgs_upload.conf --dry-run /path/to/data/ eadb_wgs_upload:/ -R
+dcache_cp --config ./eadb_wgs_upload.conf           /path/to/data/ eadb_wgs_upload:/ -R
+dcache_ls --config ./eadb_wgs_upload.conf -lRH --checksum eadb_wgs_upload:/
+```
+
+Re-running the same command resumes: files already uploaded with a matching
+checksum are skipped. Upload-only macaroons cannot overwrite or delete; an
+attempt to replace an existing file with different content fails and may leave
+a `.dcache-cp-*.part` file that the data owner must remove.
 
 ## Quick start
 
@@ -89,7 +127,9 @@ If not found in `~/macaroons/`, the tool searches project-level directories:
 
 Falls back to `$RCLONE_CONFIG`, `~/config/rclone/rclone.conf`,
 `~/.config/rclone/rclone.conf` if no match is found.
-Use `--config` to override explicitly.
+Use `--config` to override explicitly. The config section is chosen with
+`--remote`; if the config has a single section it is used regardless of the
+prefix you typed.
 
 ### Download destinations and dry runs
 
@@ -119,7 +159,9 @@ When `dcache_cp` resolves `~/macaroons/dcache.conf`, it also checks for
 
 ### Upload flow
 
-1. Enumerate local files
+1. Enumerate local files. A directory source keeps its name under a directory
+   destination (`data/` → `remote:/batch1/data/…`). An empty destination
+   (`remote:` or `remote:/`) is the remote root and is treated as a directory.
 2. For each file (parallel, `--workers` threads):
    - Skip if remote checksum already matches (`--no-skip-verified` to disable)
    - Copy to a unique temporary remote file using `rclone copyto --ignore-times`
@@ -352,6 +394,8 @@ options:
 | `RCLONE_CONFIG` | Default rclone config path |
 | `RCLONE_REMOTE` | Default remote name |
 | `ADA` | Path to ada executable |
+| `DCACHE_CP_RCLONE` | Path to rclone executable (skips PATH lookup and auto-download) |
+| `DCACHE_CP_CURL_UPLOAD_BYTES` | Size at or above which uploads use curl (default 100 GiB; 0 disables) |
 | `DCACHE_API` / `ADA_API` | dCache API URL |
 | `MYQUOTA_PROJECTSPACES` | Space-separated project names for Snellius config discovery |
 

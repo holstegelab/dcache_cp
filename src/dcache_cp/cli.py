@@ -119,8 +119,7 @@ _ADA_CACHE_DIRS = [
 def _update_ada() -> None:
     """Download ada from GitHub into the first candidate dir where it fits."""
     try:
-        with urllib.request.urlopen(_ADA_URL, timeout=10) as resp:
-            data = resp.read()
+        data = _fetch_url(_ADA_URL, timeout=10)
     except Exception as exc:
         LOG.debug("Could not fetch ada from GitHub: %s", exc)
         return
@@ -195,6 +194,130 @@ def _default_ada() -> str:
         cached = _find_ada_cache()
 
     return str(cached) if cached else "ada"
+
+
+# ---------------------------------------------------------------------------
+# rclone: use $DCACHE_CP_RCLONE, else rclone on PATH, else a cached official
+# release downloaded (SHA256-verified) from downloads.rclone.org on first use.
+# ---------------------------------------------------------------------------
+
+_RCLONE_DOWNLOADS = "https://downloads.rclone.org"
+_RCLONE_OS = {"linux": "linux", "darwin": "osx"}
+_RCLONE_ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+_rclone_lock = threading.Lock()
+_rclone_resolved: str | None = None
+_rclone_error: RuntimeError | None = None  # remembered so workers don't retry the download
+
+
+def _fetch_url(url: str, timeout: float = 60) -> bytes:
+    """GET a URL. Python's CA bundle is often missing (relocated conda envs,
+    python.org builds on macOS), so fall back to certifi, then to curl."""
+    import ssl
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.URLError as exc:
+        if not isinstance(getattr(exc, "reason", None), ssl.SSLError):
+            raise
+        first_error = exc
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        with urllib.request.urlopen(url, timeout=timeout, context=ctx) as resp:
+            return resp.read()
+    except (ImportError, urllib.error.URLError):
+        pass
+    if shutil.which("curl"):
+        proc = subprocess.run(["curl", "-fsSL", "--max-time", str(int(timeout)), url],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if proc.returncode == 0:
+            return proc.stdout
+        raise RuntimeError(f"curl failed for {url}: {proc.stderr.decode(errors='replace').strip()}")
+    raise first_error
+
+
+def _rclone_platform() -> str:
+    osname = _RCLONE_OS.get(sys.platform if sys.platform != "linux2" else "linux")
+    arch = _RCLONE_ARCH.get(os.uname().machine.lower())
+    if not osname or not arch:
+        raise RuntimeError(f"no automatic rclone download for {sys.platform}/{os.uname().machine}; "
+                           "install rclone (https://rclone.org/downloads/) and put it on PATH")
+    return f"{osname}-{arch}"
+
+
+def _find_rclone_cache() -> Path | None:
+    for d in _ADA_CACHE_DIRS:
+        p = d / "rclone"
+        try:
+            if p.is_file() and p.stat().st_size > 0 and os.access(p, os.X_OK):
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def _download_rclone() -> Path:
+    """Download the current rclone release, verify its SHA256, cache the binary."""
+    import io
+    import zipfile
+
+    plat = _rclone_platform()
+    version = _fetch_url(f"{_RCLONE_DOWNLOADS}/version.txt").decode().split()[-1]  # "rclone v1.76.0"
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", version):
+        raise RuntimeError(f"unexpected rclone version string: {version!r}")
+    zip_name = f"rclone-{version}-{plat}.zip"
+    sums = _fetch_url(f"{_RCLONE_DOWNLOADS}/{version}/SHA256SUMS").decode()
+    m = re.search(rf"^([0-9a-f]{{64}})\s+{re.escape(zip_name)}$", sums, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f"{zip_name} not listed in rclone SHA256SUMS")
+    LOG.info("rclone not found on PATH; downloading %s from %s", zip_name, _RCLONE_DOWNLOADS)
+    data = _fetch_url(f"{_RCLONE_DOWNLOADS}/{version}/{zip_name}", timeout=300)
+    if hashlib.sha256(data).hexdigest() != m.group(1):
+        raise RuntimeError(f"SHA256 mismatch for downloaded {zip_name}")
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        member = f"rclone-{version}-{plat}/rclone"
+        binary = zf.read(member)
+
+    errors = []
+    for d in _ADA_CACHE_DIRS:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            tmp = d / f".rclone.{os.getpid()}.tmp"
+            tmp.write_bytes(binary)
+            tmp.chmod(0o755)
+            os.replace(tmp, d / "rclone")  # atomic: safe if several processes race
+            LOG.info("installed rclone %s at %s", version, d / "rclone")
+            return d / "rclone"
+        except OSError as exc:
+            errors.append(f"{d}: {exc}")
+    raise RuntimeError("no writable location to cache rclone: " + "; ".join(errors))
+
+
+def rclone_bin() -> str:
+    """Return the rclone executable to run, downloading it once if necessary."""
+    global _rclone_resolved, _rclone_error
+    if _rclone_resolved:
+        return _rclone_resolved
+    with _rclone_lock:
+        if _rclone_resolved:
+            return _rclone_resolved
+        if _rclone_error is not None:
+            raise _rclone_error
+        found = os.environ.get("DCACHE_CP_RCLONE") or shutil.which("rclone")
+        if not found:
+            cached = _find_rclone_cache()
+            if cached is None:
+                try:
+                    cached = _download_rclone()
+                except (OSError, RuntimeError, urllib.error.URLError) as exc:
+                    _rclone_error = RuntimeError(
+                        f"rclone is not installed and automatic download failed ({exc}); "
+                        "install rclone from https://rclone.org/downloads/ and put it on PATH, "
+                        "or set DCACHE_CP_RCLONE=/path/to/rclone")
+                    raise _rclone_error from exc
+            found = str(cached)
+        _rclone_resolved = found
+        return found
 
 
 _SNELLIUS_WORK_GLOBS = ["/gpfs/work*/0"]
@@ -554,6 +677,8 @@ def run_command(cmd: list[str], check: bool = True, *, timeout: float | None = D
         raise TransferCancelled("transfer cancelled")
     if not quiet:
         LOG.debug("cmd: %s", redacted(shlex.join([str(x) for x in cmd])))
+    if cmd and cmd[0] == "rclone":
+        cmd = [rclone_bin(), *cmd[1:]]
     process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     deadline = time.monotonic() + timeout if timeout is not None else None
     try:
@@ -1217,10 +1342,10 @@ def plan_upload(source: Path, destination: str, recursive: bool,
     if not source.exists():
         raise FileNotFoundError(f"source does not exist: {source}")
 
-    dest_is_dir = destination.endswith("/")
     cleaned = destination.strip("/")
-    if not cleaned:
-        raise ValueError("destination must not be empty")
+    # An empty destination ("remote:" or "remote:/") is the remote root, e.g. the
+    # folder a chrooted upload macaroon is confined to; treat it as a directory.
+    dest_is_dir = destination.endswith("/") or not cleaned
 
     if source.is_file():
         resolved = source.resolve(strict=True)
@@ -4482,7 +4607,12 @@ class _BundleMountManager:
 
     @classmethod
     def available(cls) -> bool:
-        return bool(shutil.which("rclone") and shutil.which("unsquashfs") and cls._find_unmount_cmd())
+        if not (shutil.which("unsquashfs") and cls._find_unmount_cmd()):
+            return False
+        try:
+            return bool(rclone_bin())
+        except RuntimeError:
+            return False
 
     def ensure_mounted(self) -> Path:
         with self._lock:
@@ -4913,6 +5043,13 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
     config = load_rclone_config(rclone_config)
     remote = resolve_remote_name(config, args.remote)
     api = resolve_api_url(args.api, config[remote])
+    # Resolve (and if needed download) rclone once, up front, so a missing rclone
+    # fails fast instead of per file after retries.
+    try:
+        rclone_bin()
+    except RuntimeError as exc:
+        LOG.error("%s", exc)
+        return 1
     download_bundle_enabled = (
         direction == "download"
         and not args.literal_file_list

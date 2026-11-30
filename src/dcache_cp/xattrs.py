@@ -12,6 +12,23 @@ from pathlib import Path
 from typing import Any
 
 
+def urlopen_with_ca_fallback(request, timeout: float = 60):
+    """urlopen, retrying with certifi's CA bundle when Python's own CA store is
+    missing or incomplete (relocated conda envs, python.org builds on macOS)."""
+    import ssl
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.URLError as exc:
+        if isinstance(exc, urllib.error.HTTPError) or not isinstance(exc.reason, ssl.SSLError):
+            raise
+        try:
+            import certifi
+        except ImportError:
+            raise exc from None
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        return urllib.request.urlopen(request, timeout=timeout, context=ctx)
+
+
 class NamespaceXattrError(RuntimeError):
     def __init__(self, method: str, url: str, status: int, body: str):
         detail = body.strip() or "<empty response body>"
@@ -120,7 +137,7 @@ class NamespaceXattrClient:
 
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with urlopen_with_ca_fallback(request, timeout=60) as response:
                 body = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")

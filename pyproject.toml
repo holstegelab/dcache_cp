@@ -10,6 +10,8 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [{ name = "Marc" }]
+# certifi: fallback CA bundle when Python's own is missing (relocated conda, macOS python.org)
+dependencies = ["certifi"]
 
 [project.scripts]
 dcache_cp = "dcache_cp.cli:entry_point"
