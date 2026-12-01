@@ -396,3 +396,95 @@ class BulkCompletionTests(unittest.TestCase):
         with patch.object(self.stage, "_api_request", return_value=json.dumps(self.status(self.unpin, "QUEUED"))):
             with self.assertRaises(TimeoutError):
                 self.stage._wait_request_terminal(self.unpin)
+
+
+class OnlineFirstTests(unittest.TestCase):
+    """Files that are already ONLINE are downloaded without a stage request."""
+
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+        self.entries = [dict(remote_path=f"d/f{i}", local_path=self.root / f"o{i}", rel=f"f{i}", size=10)
+                        for i in range(3)]
+
+    def stage(self, online):
+        stage = FakeStage()
+        stage.available.update(online)
+        stage.is_online = lambda path: "/" + path.strip("/") in stage.available
+        return stage
+
+    def run_pipeline(self, stage, transfer=None, **kw):
+        progress = cli.Progress(3, 30)
+        cli._execute_pipeline_download(self.entries, transfer or FakeTransfer(), stage, 2, progress, Mock(),
+                                       10, 1000, "7D", 0, 2, True, **kw)
+        return progress
+
+    def test_all_online_needs_no_staging(self):
+        stage = self.stage({"/d/f0", "/d/f1", "/d/f2"})
+        progress = self.run_pipeline(stage)
+        self.assertEqual(stage.stage_calls, [])
+        self.assertEqual(progress.validated_files, 3)
+        self.assertFalse(progress.failed)
+
+    def test_only_nearline_files_are_staged(self):
+        stage = self.stage({"/d/f1"})
+        progress = self.run_pipeline(stage)
+        self.assertEqual(stage.stage_calls, [["/d/f0", "/d/f2"]])
+        self.assertEqual(stage.unstage_calls, stage.stage_calls)
+        self.assertEqual(progress.validated_files, 3)
+
+    def test_stage_all_keeps_old_behaviour(self):
+        stage = self.stage({"/d/f0", "/d/f1", "/d/f2"})
+        self.run_pipeline(stage, stage_all=True)
+        self.assertEqual(stage.stage_calls, [["/d/f0", "/d/f1", "/d/f2"]])
+
+    def test_evicted_file_falls_back_to_staging(self):
+        stage = self.stage({"/d/f0", "/d/f1", "/d/f2"})
+
+        class EvictingTransfer(FakeTransfer):
+            evicted = False
+
+            def download(self, entry):
+                if entry["rel"] == "f1" and not self.evicted:
+                    self.evicted = True
+                    stage.available.discard("/d/f1")  # cached copy dropped before the read
+                    raise RuntimeError("read timed out")
+                return super().download(entry)
+
+        progress = self.run_pipeline(stage, transfer=EvictingTransfer())
+        self.assertEqual(stage.stage_calls, [["/d/f1"]])
+        self.assertEqual(progress.validated_files, 3)
+        self.assertFalse(progress.failed)
+
+    def test_failure_of_online_file_is_reported_not_restaged(self):
+        stage = self.stage({"/d/f0", "/d/f1", "/d/f2"})
+
+        class BrokenTransfer(FakeTransfer):
+            def download(self, entry):
+                if entry["rel"] == "f2":
+                    raise RuntimeError("checksum mismatch")
+                return super().download(entry)
+
+        progress = self.run_pipeline(stage, transfer=BrokenTransfer())
+        self.assertEqual(stage.stage_calls, [])
+        self.assertEqual(progress.validated_files, 2)
+        self.assertTrue(progress.failed)
+
+    def test_locality_lookup_failure_stages_everything(self):
+        stage = self.stage(set())
+        stage.poll_exception = RuntimeError("API down")
+        calls = []
+        orig = stage.poll_online_statuses
+
+        def poll(paths):  # fail only the up-front check
+            if not calls:
+                calls.append(1)
+                return orig(paths)
+            stage.poll_exception = None
+            stage.available.update(paths)
+            return orig(paths)
+        stage.poll_online_statuses = poll
+        progress = self.run_pipeline(stage)
+        self.assertEqual(stage.stage_calls, [["/d/f0", "/d/f1", "/d/f2"]])
+        self.assertEqual(progress.validated_files, 3)

@@ -81,7 +81,7 @@ from .bundles import (
     plan_anchor_bundle_jobs,
     plan_bundle_anchor_groups,
 )
-from .xattrs import NamespaceXattrClient, NamespaceXattrError, extract_bearer_token
+from .xattrs import NamespaceXattrClient, NamespaceXattrError, encode_namespace_path, extract_bearer_token
 
 LOG = logging.getLogger("dcache_cp")
 
@@ -2820,6 +2820,10 @@ def print_summary(
 # Staging manager  (uses ada CLI)
 # ---------------------------------------------------------------------------
 
+_ADA_STAT_PARAMS = {k: "true" for k in ("children", "locality", "locations", "qos",
+                                        "xattr", "labels", "checksum", "optional")}
+
+
 class StageManager:
     """Bulk stage / poll / destage via the ``ada`` CLI."""
 
@@ -2844,6 +2848,8 @@ class StageManager:
         self._request_urls: dict[str, str] = {}
         self._pin_requests: dict[str, set[str]] = {}
         self._pending_pins: set[str] = set()
+        # When set, locality lookups use the REST API directly (no ada/jq).
+        self.rest_client: NamespaceXattrClient | None = None
 
     def cancel(self) -> None:
         self.cancel_event.set()
@@ -2857,6 +2863,8 @@ class StageManager:
         return min(DEFAULT_COMMAND_TIMEOUT, remaining)
 
     def _run_ada(self, arguments: list[str], *, check: bool = True, cleanup: bool = False):
+        if not self.ada_cmd:  # fetched lazily: only needed once something must be staged
+            self.ada_cmd = _default_ada()
         return run_ada(self.ada_cmd, self.tokenfile, self.api, arguments, remote=self.remote,
                        check=check, timeout=DEFAULT_COMMAND_TIMEOUT if cleanup else self._command_timeout(),
                        cancel_event=None if cleanup else self.cancel_event)
@@ -3123,6 +3131,16 @@ class StageManager:
 
     def _stat_json(self, remote_path: str) -> tuple[dict | None, str | None]:
         """Return parsed ``ada --stat`` JSON for a path, or an error string."""
+        if self.rest_client is not None:
+            # Same query as ``ada --stat``, straight from the REST API.
+            try:
+                data = self.rest_client._request(
+                    "GET", "namespace/" + encode_namespace_path(remote_path), params=_ADA_STAT_PARAMS)
+            except NamespaceXattrError as exc:
+                return None, f"stat failed for {remote_path}: HTTP {exc.status}"
+            except (RuntimeError, OSError) as exc:
+                return None, f"stat failed for {remote_path}: {exc}"
+            return (data, None) if isinstance(data, dict) else (None, f"unexpected stat response for {remote_path}")
         result = self._run_ada(["--stat", "/" + remote_path.strip("/")], check=False)
         if result.returncode != 0:
             detail = (result.stderr.strip() or result.stdout.strip()).splitlines()
@@ -4841,15 +4859,85 @@ def _validate_retained_stage_limits(files: list[dict], max_files: int, max_bytes
         raise ValueError("--no-destage would retain more data than the staging limits; increase the limits or allow destaging")
 
 
+def _online_paths(stage_mgr: StageManager, paths: list[str]) -> set[str]:
+    """Paths that are ONLINE right now (one stat per parent directory).
+
+    Lookup errors count as "not online": those files simply get staged."""
+    try:
+        online, errors = stage_mgr.poll_online_statuses(paths)
+    except (RuntimeError, OSError, subprocess.SubprocessError, TimeoutError) as exc:
+        LOG.warning("could not check which files are online (%s); staging all", exc)
+        return set()
+    if errors:
+        LOG.debug("locality lookup failed for %d file(s); they will be staged", len(errors))
+    return set(online)
+
+
+def _download_online_first(
+    files: list[dict], worker_fn, stage_mgr: StageManager, workers: int,
+    progress: Progress, bar: ProgressBar, *, result_handler=None,
+) -> list[dict]:
+    """Download already-online files without staging them.
+
+    Without a pin, dCache may evict a cached tape copy before it is read. A failed
+    download whose file is no longer ONLINE is therefore handed back (not counted
+    as failed) so the caller can stage it; all other outcomes are final."""
+    if not files:
+        return []
+    needs_stage: list[dict] = []
+    pool = _DaemonWorkerPool(worker_fn, workers, name_prefix="online-download-worker")
+    try:
+        for i, e in enumerate(files):
+            pool.submit(e)
+            if i < workers - 1:
+                time.sleep(0.5)  # stagger the first wave (checksum API rate limits)
+        pool.finish_submissions()
+        remaining = len(files)
+        while remaining:
+            try:
+                entry, exc, result = pool.get_result(timeout=0.2)
+            except queue.Empty:
+                bar.update()
+                continue
+            remaining -= 1
+            if (exc is not None and not isinstance(exc, (TransferCancelled, SourceChangedError))
+                    and not stage_mgr.is_online(str(entry["remote_path"]))):
+                LOG.info("%s is no longer online; staging it", entry["remote_path"])
+                needs_stage.append(entry)
+                continue
+            _handle_worker_result(entry, exc, result, progress, bar, result_handler=result_handler)
+    except BaseException:
+        pool.stop()
+        raise
+    finally:
+        pool.join(timeout=1)
+    return needs_stage
+
+
 def _execute_pipeline_download(
     files: list[dict], transferer: Transferer, stage_mgr: StageManager,
     workers: int, progress: Progress, bar: ProgressBar, stage_batch: int,
     stage_batch_bytes: int, stage_lifetime: str, stage_poll: int,
     stage_timeout: int, destage: bool, worker_fn=None, result_handler=None,
+    stage_all: bool = False,
 ):
-    """Stage unique sources in bounded batches, retaining every output request."""
+    """Stage unique sources in bounded batches, retaining every output request.
+
+    Unless ``stage_all``, files that are already ONLINE are downloaded first
+    without a stage request; only the rest is staged (and pinned)."""
     moving = getattr(transferer, "delete_source", False) is True
     _validate_transfer_plan(files, "download", moving)
+    if not stage_all and files:
+        online = _online_paths(stage_mgr, sorted({"/" + e["remote_path"].strip("/") for e in files}))
+        if online:
+            direct = [e for e in files if "/" + e["remote_path"].strip("/") in online]
+            files = [e for e in files if "/" + e["remote_path"].strip("/") not in online]
+            LOG.info("%d of %d file(s) already online: downloading those without staging",
+                     len(direct), len(direct) + len(files))
+            files += _download_online_first(direct, worker_fn or transferer.download, stage_mgr, workers,
+                                            progress, bar, result_handler=result_handler)
+            if not files:
+                return
     by_path: dict[str, list[dict]] = {}
     for entry in files:
         path = "/" + entry["remote_path"].strip("/")
@@ -5057,7 +5145,10 @@ def build_parser(*, prog: str = "dcache_cp", delete_source: bool = False) -> arg
                     help="Ignore bundle xattrs and treat remote layout as plain physical files")
     # Staging options (download only)
     p.add_argument("--no-stage", action="store_true",
-                    help="Skip staging; assume files are already online (download only)")
+                    help="Never stage: download everything directly, even files only on tape (download only)")
+    p.add_argument("--stage-all", action="store_true",
+                    help="Stage and pin every file, also those already online "
+                         "(default: online files are downloaded without staging)")
     p.add_argument("--no-destage", action="store_true",
                     help="Keep files staged after download (default: destage after verified copy)")
     p.add_argument("--stage-batch", type=int, default=DEFAULT_STAGE_BATCH,
@@ -5416,7 +5507,8 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
             LOG.debug("REST checksum lookup unavailable, using ada: %s", exc)
 
     # ada (bash + curl + jq) is only fetched when something will run it.
-    if checksum_client is None or direction == "download":
+    # Downloads that need staging fetch it lazily (StageManager._run_ada).
+    if checksum_client is None:
         args.ada = args.ada or _default_ada()
 
     # ---- Transferer ----
@@ -5608,6 +5700,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
                 )
         else:
             stage_mgr = StageManager(args.ada, rclone_config, api, config[remote])
+            stage_mgr.rest_client = checksum_client
             if files:
                 _execute_pipeline_download(
                     files=files,
@@ -5623,6 +5716,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
                     stage_timeout=args.stage_timeout,
                     destage=(not args.no_destage) and (not delete_source),
                     worker_fn=transferer.download,
+                    stage_all=args.stage_all,
                 )
             if download_bundle_entries:
                 active_bundle_download_transferer = download_bundle_transferer or transferer
@@ -5641,6 +5735,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
                     destage=(not args.no_destage) and (not delete_source),
                     worker_fn=active_bundle_download_transferer.download_bundle,
                     result_handler=download_bundle_result_handler,
+                    stage_all=args.stage_all,
                 )
     except KeyboardInterrupt:
         transferer.cancel()

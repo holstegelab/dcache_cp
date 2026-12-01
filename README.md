@@ -217,7 +217,13 @@ them or retrying, and retain the source until verification succeeds.
 1. Enumerate remote files via `rclone lsjson`
 2. Unless `--no-skip-verified` is set, compare existing local files against remote
   checksums first and skip already verified files before staging them
-3. Process in batches of `--stage-batch` (default 10000, also limited by `--stage-batch-bytes`) to avoid exceeding staging area:
+3. Check which files are already ONLINE (one REST lookup per directory). Those
+   are downloaded right away without a stage request or pin, so a fully online
+   download needs no `ada`, no STAGE permission and no polling. Should dCache
+   evict such a cached copy before it is read, the failed download is not
+   counted; the file is staged with the rest. `--stage-all` stages and pins
+   every file instead (the old behaviour, guaranteeing files stay online).
+4. Process the remaining files in batches of `--stage-batch` (default 10000, also limited by `--stage-batch-bytes`) to avoid exceeding staging area:
    - **Stage** the batch via `ada --stage --from-file`
    - If the initial ADA stage command or a per-file stage request fails, `dcache_cp`
      falls back to authenticated 1-byte WebDAV reads to trigger dCache's normal
@@ -228,13 +234,14 @@ them or retrying, and retain the source until verification succeeds.
      then atomically replace the final filenames
    - **Destage** the batch after its downloads finish, releasing only pins belonging
      to its stage request IDs. Wait for UNPIN completion before staging another batch
-4. Repeat for the next batch
+5. Repeat for the next batch
 
 At most one batch of this command's explicit pins is active at a time. Released
 copies may remain cached, and other jobs share the pool: batch limits are not a
 space reservation. WebDAV fallback reads do not guarantee explicit pins.
 
-Use `--no-stage` if files are already online.  Use `--no-destage` to keep
+Online files are detected automatically. `--no-stage` never stages (files only
+on tape then fail to download). Use `--no-destage` to keep
 them pinned. With `--no-destage`, the entire retained set must fit the configured
 file and byte limits. A file larger than `--stage-batch-bytes` is rejected before
 staging; increase the limit explicitly. Failed pin release prevents the next batch.
@@ -402,7 +409,8 @@ options:
   --bundle-max-members Max members per bundle (default: 10000)
   --no-unpack-bundles  Download raw bundle objects without unpacking
   --ignore-bundle-xattrs Ignore bundle xattrs, treat remote as plain files
-  --no-stage           Skip staging (download only)
+  --no-stage           Never stage, download everything directly (download only)
+  --stage-all          Also stage and pin files that are already online
   --no-destage         Keep files staged after download
   --stage-batch N      Files to stage per batch (default: 10000)
   --stage-batch-bytes N Max staged bytes (default: 5497558138880 = 5 TiB)
