@@ -323,6 +323,65 @@ def rclone_bin() -> str:
         return found
 
 
+_MACAROON_EXPIRY_WARN_DAYS = 7
+
+
+def check_macaroon(remote_cfg, rclone_config: Path, remote: str, *, probe: bool = True) -> str | None:
+    """Fail fast on an unusable macaroon instead of failing every file after retries.
+
+    1. Offline: read the ``before:`` caveat; refuse if expired, warn if close.
+    2. Online (``probe``): one cheap ``rclone lsjson --stat remote:``. Only an
+       authentication failure (HTTP 401, e.g. expired, wrong IP, revoked) is
+       reported; network trouble or 403/404 is left to the normal retry logic.
+
+    Returns an error message, or None if nothing is known to be wrong.
+    """
+    import datetime as _dt
+    from .xattrs import macaroon_expiry
+    try:
+        token = extract_bearer_token(remote_cfg, rclone_config) if remote_cfg is not None else None
+    except Exception:
+        token = None
+    if token and (remote_cfg.get("bearer_token", fallback="") or "").strip():
+        expiry = macaroon_expiry(token)
+        if expiry is not None:
+            now = _dt.datetime.now(_dt.timezone.utc)
+            when = expiry.strftime("%Y-%m-%d %H:%M UTC")
+            if expiry <= now:
+                days = (now - expiry).days
+                return (f"the macaroon in {rclone_config} expired on {when}"
+                        f"{f' ({days} days ago)' if days else ''}. "
+                        "Ask the person who sent it for a new one.")
+            if expiry - now < _dt.timedelta(days=_MACAROON_EXPIRY_WARN_DAYS):
+                LOG.warning("the macaroon in %s expires on %s; long transfers may fail after that", rclone_config, when)
+    if not probe:
+        return None
+    try:
+        result = run_command(["rclone", "--config", str(rclone_config), "lsjson", "--stat", f"{remote}:"],
+                             check=False, timeout=180, quiet=True)
+    except Exception as exc:  # network/timeouts: let the transfer itself retry
+        LOG.debug("macaroon probe skipped: %s", exc)
+        return None
+    err = getattr(result, "stderr", None)
+    if getattr(result, "returncode", 0) == 0 or not isinstance(err, str):
+        return None
+    err = _redact_http_secrets(err)
+    m = re.search(r"401[^\n]*", err)
+    if not m and "login denied" not in err.lower():
+        LOG.debug("macaroon probe failed (not an authentication error): %s", err.strip()[-300:])
+        return None
+    detail = m.group(0).strip() if m else err.strip().splitlines()[-1]
+    detail = re.sub(r"^401\s*", "", detail)
+    hint = "Ask the person who sent it for a new one."
+    low = detail.lower()
+    if "ip caveat" in low:
+        hint = ("This machine's IP address is not allowed by the macaroon; run from a machine in the "
+                "allowed range, or ask the person who sent it for a macaroon that allows this IP.")
+    elif "expired" in low:
+        hint = "The macaroon has expired. " + hint
+    return f"dCache rejected the macaroon in {rclone_config} (HTTP 401: {detail}). {hint}"
+
+
 _SNELLIUS_WORK_GLOBS = ["/gpfs/work*/0"]
 _SPIDER_PROJECT_DIR = Path("/project")
 
@@ -5139,6 +5198,11 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
         rclone_bin()
     except RuntimeError as exc:
         LOG.error("%s", exc)
+        return 1
+    # --dry-run promises no remote calls: only the offline expiry check then.
+    problem = check_macaroon(config[remote], rclone_config, remote, probe=not args.dry_run)
+    if problem:
+        LOG.error("%s", problem)
         return 1
     download_bundle_enabled = (
         direction == "download"

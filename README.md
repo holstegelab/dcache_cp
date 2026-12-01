@@ -81,6 +81,13 @@ checksum are skipped. Upload-only macaroons cannot overwrite or delete; an
 attempt to replace an existing file with different content fails and may leave
 a `.dcache-cp-*.part` file that the data owner must remove.
 
+Before transferring, `dcache_cp`/`dcache_ls` check the macaroon and stop with a
+clear message instead of retrying every file: an expired macaroon is detected
+offline (and a warning is shown if it expires within 7 days), and a macaroon that
+dCache rejects (HTTP 401, e.g. this machine's IP is outside the macaroon's
+allowed range) is reported with dCache's reason. `--dry-run` only does the
+offline check.
+
 ## Quick start
 
 ```bash

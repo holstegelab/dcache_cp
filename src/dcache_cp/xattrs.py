@@ -29,6 +29,32 @@ def urlopen_with_ca_fallback(request, timeout: float = 60):
         return urllib.request.urlopen(request, timeout=timeout, context=ctx)
 
 
+def macaroon_expiry(token: str):
+    """Return the ``before:`` caveat of a dCache macaroon as an aware UTC datetime,
+    or None if the token is not a decodable macaroon or has no expiry.
+
+    Caveats are stored as readable text inside the (base64) macaroon, so no
+    signature check or secret is needed to read them."""
+    import base64
+    import datetime as _dt
+    import re
+    token = (token or "").strip()
+    if not token:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    except (ValueError, TypeError):
+        return None
+    times = []
+    for m in re.finditer(rb"before:(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", raw):
+        try:
+            times.append(_dt.datetime.strptime(m.group(1).decode(), "%Y-%m-%dT%H:%M:%S")
+                         .replace(tzinfo=_dt.timezone.utc))
+        except ValueError:
+            continue
+    return min(times) if times else None  # several caveats: the earliest wins
+
+
 class NamespaceXattrError(RuntimeError):
     def __init__(self, method: str, url: str, status: int, body: str):
         detail = body.strip() or "<empty response body>"

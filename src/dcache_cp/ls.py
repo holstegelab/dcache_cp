@@ -34,6 +34,7 @@ from .cli import (
     MACAROON_DIR,
     _ada_reports_missing_path,
     _ada_tokenfile_cmd,
+    check_macaroon,
     _default_ada,
     format_bytes,
     parse_remote_prefix,
@@ -1048,6 +1049,10 @@ def main() -> int:
     config = load_rclone_config(rclone_config)
     remote = resolve_remote_name(config, args.remote)
     api = resolve_api_url(args.api, config[remote])
+    problem = check_macaroon(config[remote], rclone_config, remote)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 1
     global _REST_CLIENT
     _REST_CLIENT = None
     if (api and not args.ada and not os.environ.get("ADA")
