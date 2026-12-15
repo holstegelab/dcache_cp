@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__
+from .version import version_string
 from .bundles import bundle_object_remote_path, decode_anchor_routes, decode_bundle_deleted, decode_bundle_deprecated, decode_bundle_members
 
 BUNDLE_STORE_DIR = ".dcpacks"
@@ -1029,7 +1029,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ada",
                    help="ada executable (default: bundled or $ADA)")
     p.add_argument("--api", help="dCache API URL override")
-    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--version", action="version", version=f"%(prog)s {version_string()}")
     return p
 
 

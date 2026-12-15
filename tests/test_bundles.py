@@ -36,7 +36,7 @@ class ApiResolutionTests(unittest.TestCase):
         with mock.patch.object(cli, "_read_ada_default_api", return_value=None):
             self.assertEqual(
                 cli.resolve_api_url(None, self.remote_cfg),
-                "https://webdav.grid.surfsara.nl/api/v1",
+                "https://dcacheview.grid.surfsara.nl:22880/api/v1",
             )
 
     def test_resolve_api_url_prefers_configured_api_over_inferred_url(self) -> None:

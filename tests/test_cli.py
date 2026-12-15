@@ -27,6 +27,9 @@ class DownloadTests(unittest.TestCase):
         self.cache = cache.start()
         self.cache.get.return_value = None
         self.addCleanup(cache.stop)
+        check_api = patch.object(cli, "check_api", return_value=None)  # no network
+        check_api.start()
+        self.addCleanup(check_api.stop)
         command = patch.object(cli, "run_command", side_effect=self.remote_command)
         self.run_command = command.start()
         self.addCleanup(command.stop)

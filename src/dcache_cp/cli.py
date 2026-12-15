@@ -51,6 +51,7 @@ import zlib
 from pathlib import Path
 
 from . import __version__
+from .version import version_string
 from .tempfiles import get_temp_root, mkdtemp as dcache_mkdtemp, named_tempfile
 from .bundles import (
     DEFAULT_BUNDLE_FORMAT,
@@ -692,6 +693,11 @@ def _read_ada_default_api() -> str | None:
     return api
 
 
+# SURF serves the REST API on another host than WebDAV; <webdav host>/api/v1 is a 404 there.
+_SURF_WEBDAV_HOST_RE = re.compile(r"webdav[\w-]*\.grid\.(?:surfsara|sara)\.nl", re.IGNORECASE)
+_SURF_API_URL = "https://dcacheview.grid.surfsara.nl:22880/api/v1"
+
+
 def _infer_api_url_from_remote(remote_cfg: configparser.SectionProxy) -> str | None:
     webdav_url = (remote_cfg.get("url", fallback=None) or "").strip()
     if not webdav_url:
@@ -699,6 +705,8 @@ def _infer_api_url_from_remote(remote_cfg: configparser.SectionProxy) -> str | N
     parsed = urllib.parse.urlsplit(webdav_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
+    if _SURF_WEBDAV_HOST_RE.fullmatch(parsed.hostname or ""):
+        return _SURF_API_URL
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/api/v1", "", ""))
 
 
@@ -712,6 +720,30 @@ def resolve_api_url(explicit: str | None, remote_cfg: configparser.SectionProxy)
         or _read_ada_default_api()
         or _infer_api_url_from_remote(remote_cfg)
     )
+
+
+def _wrong_api_message(api: str | None) -> str:
+    return (f"{api} is not a dCache REST API (HTTP 404), so checksums cannot be verified. "
+            "Give the right address with --api URL or an 'api = URL' line in the rclone config "
+            f"(SURF: {_SURF_API_URL})")
+
+
+def check_api(client: NamespaceXattrClient) -> str | None:
+    """Catch a wrong API address before transferring, not after uploading the first file.
+
+    Returns an error message if the address is not a REST API. An unreachable API
+    (firewall, outage) only gives a warning: checksum lookups have their own retries.
+    """
+    try:
+        client.get_user()
+    except NamespaceXattrError as exc:
+        if exc.is_wrong_api:
+            return _wrong_api_message(client.api)
+        LOG.debug("API check: HTTP %d", exc.status)
+    except (RuntimeError, OSError) as exc:
+        LOG.warning("cannot reach the dCache API at %s (%s); files cannot be verified without it. "
+                    "Check that this machine may connect to that host and port", client.api, exc)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -2779,6 +2811,7 @@ def print_summary(
     line(f"{_C.BOLD}{_C.CYAN}{'=' * 34}{_C.RESET}")
     arrow = f"{_C.GREEN}\u2191{_C.RESET}" if direction == "upload" else f"{_C.BLUE}\u2193{_C.RESET}"
     line(f"  {arrow} direction : {_C.BOLD}{direction}{_C.RESET}")
+    line(f"    version   : {version_string()}")
     line(f"    planned   : {progress.total_files} files, {format_bytes(progress.total_bytes)}")
     line(
         f"    {label:<10s}: {_C.GREEN}{transferred_files}{_C.RESET} files, "
@@ -3947,6 +3980,8 @@ class Transferer:
             try:
                 checksums = self.checksum_client.get_checksums(path)
             except NamespaceXattrError as exc:
+                if exc.is_wrong_api:
+                    raise RuntimeError(_wrong_api_message(self.api)) from None
                 if exc.status == 404:
                     raise FileNotFoundError(f"remote path not found for checksum lookup: {remote_path}") from None
                 if (exc.status == 429 or exc.status >= 500) and backoff(60):
@@ -5165,7 +5200,7 @@ def build_parser(*, prog: str = "dcache_cp", delete_source: bool = False) -> arg
     p.add_argument("--quota-pool", metavar="POOLGROUP",
                     help="Show quota usage from ada --space <poolgroup> in progress bar")
     p.add_argument("--verbose", action="store_true", help="Enable debug logging")
-    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    p.add_argument("--version", action="version", version=f"%(prog)s {version_string()}")
     return p
 
 
@@ -5277,6 +5312,8 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
     if args.retry_wait < 0 or args.checksum_timeout <= 0 or args.stage_timeout <= 0 or args.stage_poll < 0:
         LOG.error("retry/poll intervals must be >= 0 and checksum/stage timeouts must be > 0")
         return 1
+
+    LOG.info("%sversion%s : %s %s", _C.DIM, _C.RESET, prog, version_string())
 
     # ---- Resolve config ----
     rclone_config = resolve_config_for_prefix(prefix, args.config)
@@ -5505,6 +5542,11 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
             checksum_client = NamespaceXattrClient(api, extract_bearer_token(config[remote], rclone_config))
         except Exception as exc:  # no usable token: fall back to ada
             LOG.debug("REST checksum lookup unavailable, using ada: %s", exc)
+    if checksum_client is not None:
+        problem = check_api(checksum_client)
+        if problem:
+            LOG.error("%s", problem)
+            return 1
 
     # ada (bash + curl + jq) is only fetched when something will run it.
     # Downloads that need staging fetch it lazily (StageManager._run_ada).

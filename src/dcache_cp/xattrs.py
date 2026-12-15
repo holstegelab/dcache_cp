@@ -64,6 +64,19 @@ class NamespaceXattrError(RuntimeError):
         self.status = status
         self.body = body
 
+    @property
+    def is_wrong_api(self) -> bool:
+        """404 from something other than a dCache REST API, which reports errors as JSON."""
+        return self.status == 404 and bool(self.body.strip()) and not _is_json(self.body)
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
 
 def normalize_remote_path(remote_path: str) -> str:
     cleaned = str(remote_path).strip("/")
@@ -177,6 +190,10 @@ class NamespaceXattrClient:
             return json.loads(body)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"{method} {url} returned non-JSON data: {body[:400]}") from exc
+
+    def get_user(self) -> Any:
+        """Describe the current login; a cheap request that every dCache REST API answers."""
+        return self._request("GET", "user")
 
     def get_checksums(self, remote_path: str) -> dict[str, str]:
         """Return {TYPE: value} for a file, e.g. {"ADLER32": "9594c65e"}; {} if not yet computed."""

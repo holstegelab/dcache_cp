@@ -432,12 +432,26 @@ options:
 | `DCACHE_CP_CHECKSUM` | `ada` to use ada instead of the built-in REST client for checksums/listing |
 | `DCACHE_CP_RCLONE` | Path to rclone executable (skips PATH lookup and auto-download) |
 | `DCACHE_CP_CURL_UPLOAD_BYTES` | Size at or above which uploads use curl (default 100 GiB; 0 disables) |
-| `DCACHE_API` / `ADA_API` | dCache API URL |
+| `DCACHE_API` / `ADA_API` | dCache API URL (see [API address](#api-address)) |
 | `MYQUOTA_PROJECTSPACES` | Space-separated project names for Snellius config discovery |
+
+## API address
+
+Files are transferred over WebDAV (the `url` in the rclone config). Checksums come
+from the dCache REST API, which can be on another host and port. Its address is the
+first of: `--api`, `$DCACHE_API` / `$ADA_API`, `api = URL` in the rclone config,
+`api=` in `~/.ada/ada.conf` or `/etc/ada.conf`, and otherwise a guess from the
+WebDAV URL: `https://dcacheview.grid.surfsara.nl:22880/api/v1` for SURF's
+`webdav*.grid.surfsara.nl` hosts, `<webdav host>/api/v1` for others.
+
+The address is checked before anything is transferred. If it is not a dCache REST
+API the run stops; if it cannot be reached you get a warning, usually because a
+firewall blocks outgoing connections to that port (22880 at SURF).
 
 ## Example output
 
 ```
+2026-04-01 10:00:00 [INFO] version : dcache_cp 0.1.0 (facfa3a 2026-12-01)
 2026-04-01 10:00:00 [INFO] config  : /home/user/macaroons/dcache.conf
 2026-04-01 10:00:00 [INFO] remote  : dcache_webdav
 2026-04-01 10:00:00 [INFO] mode    : upload
@@ -449,6 +463,7 @@ options:
 2026-04-01 10:05:30 [INFO]
 2026-04-01 10:05:30 [INFO] ====== transfer summary ======
 2026-04-01 10:05:30 [INFO]   direction : upload
+2026-04-01 10:05:30 [INFO]   version   : 0.1.0 (facfa3a 2026-12-01)
 2026-04-01 10:05:30 [INFO]   planned   : 42 files, 1.3GiB
 2026-04-01 10:05:30 [INFO]   uploaded  : 42 files, 1.3GiB
 2026-04-01 10:05:30 [INFO]   elapsed   : 05:30
