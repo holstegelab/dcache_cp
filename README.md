@@ -77,9 +77,11 @@ dcache_ls --config ./eadb_wgs_upload.conf -lRH --checksum eadb_wgs_upload:/
 ```
 
 Re-running the same command resumes: files already uploaded with a matching
-checksum are skipped. Upload-only macaroons cannot overwrite or delete; an
-attempt to replace an existing file with different content fails and may leave
-a `.dcache-cp-*.part` file that the data owner must remove.
+checksum are skipped. A macaroon without `DELETE` cannot overwrite: if a
+*different* file already exists, that file is refused before anything is uploaded.
+Add `--replace-existing` to replace it and keep the old version (see
+[Existing files](#existing-files)). Interrupted uploads may leave
+`.dcache-cp-*.part` files that the data owner must remove.
 
 Before transferring, `dcache_cp`/`dcache_ls` check the macaroon and stop with a
 clear message instead of retrying every file: an expired macaroon is detected
@@ -211,6 +213,20 @@ temporary file is retained and its path is reported for recovery.
 Allow space for a complete temporary copy alongside an existing destination.
 Interrupted transfers may leave temporary files; inspect them before removing
 them or retrying, and retain the source until verification succeeds.
+
+#### Existing files
+
+| File on dCache | Default | `--replace-existing` |
+|---|---|---|
+| Same checksum | skipped | skipped |
+| Different, macaroon has `DELETE` | overwritten, with a warning | old file kept, see below |
+| Different, macaroon lacks `DELETE` | refused before uploading | old file kept, see below |
+
+With `--replace-existing` the new file is first uploaded and verified. Then the old
+file is renamed to `<name>.replaced-<YYYYMMDD-HHMMSS>-<adler32>` and the new one gets
+the final name. This needs `MANAGE`, not `DELETE`. If a rename fails, the old file is
+put back. Nothing is deleted: old versions keep using space, are listed in the transfer
+summary, and are included when the directory is downloaded.
 
 ### Download flow
 
@@ -397,6 +413,7 @@ options:
   --api URL            dCache API URL override
   --dry-run            Show planned transfers without copying
   --no-skip-verified   Re-transfer even if checksum already matches
+  --replace-existing   Upload: keep a different existing file under another name
   --workers N          Concurrent transfer threads (default: 4)
   --max-retries N      Max retries on checksum mismatch (default: 3)
   --retry-wait SEC     Seconds between retries (default: 60)

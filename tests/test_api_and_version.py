@@ -124,7 +124,7 @@ class VersionTests(unittest.TestCase):
 
     def test_summary_shows_version(self) -> None:
         progress = mock.Mock(start_time=0, validated_bytes=0, skipped_bytes=0, validated_files=0, skipped_files=0,
-                             total_files=0, total_bytes=0, total_retries=0, failed=[])
+                             total_files=0, total_bytes=0, total_retries=0, failed=[], replaced=[])
         with mock.patch.object(cli.sys, "stderr", io.StringIO()), self.assertLogs(cli.LOG) as logs:
             cli.print_summary(progress, "upload")
         self.assertIn(version.version_string(), "\n".join(logs.output))

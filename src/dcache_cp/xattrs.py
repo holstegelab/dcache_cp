@@ -55,6 +55,20 @@ def macaroon_expiry(token: str):
     return min(times) if times else None  # several caveats: the earliest wins
 
 
+def macaroon_activities(token: str) -> set[str] | None:
+    """Return what a dCache macaroon allows (``activity:`` caveats, e.g. {"UPLOAD", "LIST"}),
+    or None if the token is not a decodable macaroon or does not limit activities."""
+    import base64
+    import re
+    token = (token or "").strip()
+    try:
+        raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    except (ValueError, TypeError):
+        return None
+    caveats = [set(m.decode().split(",")) for m in re.findall(rb"activity:([A-Z_,]+)", raw)]
+    return set.intersection(*caveats) if caveats else None  # every caveat must hold
+
+
 class NamespaceXattrError(RuntimeError):
     def __init__(self, method: str, url: str, status: int, body: str):
         detail = body.strip() or "<empty response body>"

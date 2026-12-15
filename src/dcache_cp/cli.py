@@ -82,7 +82,7 @@ from .bundles import (
     plan_anchor_bundle_jobs,
     plan_bundle_anchor_groups,
 )
-from .xattrs import NamespaceXattrClient, NamespaceXattrError, encode_namespace_path, extract_bearer_token
+from .xattrs import NamespaceXattrClient, NamespaceXattrError, encode_namespace_path, extract_bearer_token, macaroon_activities
 
 LOG = logging.getLogger("dcache_cp")
 
@@ -381,6 +381,12 @@ def check_macaroon(remote_cfg, rclone_config: Path, remote: str, *, probe: bool 
     elif "expired" in low:
         hint = "The macaroon has expired. " + hint
     return f"dCache rejected the macaroon in {rclone_config} (HTTP 401: {detail}). {hint}"
+
+
+def _macaroon_can_delete(remote_cfg) -> bool:
+    """False only if the configured token is a macaroon that leaves out DELETE."""
+    activities = macaroon_activities(remote_cfg.get("bearer_token", fallback="") or "")
+    return activities is None or "DELETE" in activities
 
 
 _SNELLIUS_WORK_GLOBS = ["/gpfs/work*/0"]
@@ -2492,6 +2498,7 @@ class Progress:
         self.failed_bytes = 0
         self.total_retries = 0
         self.failed: list[tuple[str, str]] = []
+        self.replaced: list[tuple[str, str]] = []  # (file, where the old version is kept)
         self.lock = threading.Lock()
         self.start_time = time.monotonic()
         self.status = ""  # current per-worker activity shown in the bar
@@ -2822,6 +2829,10 @@ def print_summary(
             f"    skipped   : {_C.CYAN}{progress.skipped_files}{_C.RESET} files, "
             f"{format_bytes(progress.skipped_bytes)} {_C.DIM}(already verified){_C.RESET}"
         )
+    if progress.replaced:
+        line(f"    replaced  : {_C.YELLOW}{len(progress.replaced)}{_C.RESET} files, old versions kept as:")
+        for _, old in progress.replaced:
+            line(f"      {old}")
     if progress.total_retries:
         line(f"    retries   : {_C.YELLOW}{progress.total_retries}{_C.RESET}")
     if progress.failed:
@@ -3444,6 +3455,8 @@ class Transferer:
         skip_verified: bool = True,
         delete_source: bool = False,
         checksum_client: NamespaceXattrClient | None = None,
+        can_delete: bool = True,
+        replace_existing: bool = False,
     ):
         self.rclone_config = Path(rclone_config).expanduser()
         self.remote = remote
@@ -3457,6 +3470,9 @@ class Transferer:
         self.copy_timeout = copy_timeout
         self.checksum_timeout = checksum_timeout
         self.skip_verified = skip_verified
+        # Without DELETE, dCache refuses to rename an upload over an existing file.
+        self.can_delete = can_delete
+        self.replace_existing = replace_existing
         self.delete_source = delete_source
         self.cancel_event = threading.Event()
         self.progress: Progress | None = None  # set by caller to enable status updates
@@ -3589,15 +3605,32 @@ class Transferer:
         snapshot = self._upload_snapshot(entry)
         local_adler = adler32_local(local_path, use_cache=not self.delete_source, cancel_event=self.cancel_event)
         self._assert_upload_unchanged(entry, snapshot)
-        if self.skip_verified:
+        replaced = None  # where an existing, different file is kept (--replace-existing)
+        if self.skip_verified or not self.can_delete:
             try:
                 remote_adler = self._remote_adler(remote_path)
-            except (RuntimeError, FileNotFoundError, subprocess.SubprocessError):
-                self._check_cancelled()
+            except FileNotFoundError:
                 remote_adler = None
-            if remote_adler and normalize_adler(local_adler) == normalize_adler(remote_adler):
-                self._delete_uploaded_source(entry, snapshot, local_adler)
-                return self._result(rel, remote_path, entry, local_adler, remote_adler, 0, True)
+            except (RuntimeError, subprocess.SubprocessError) as exc:
+                self._check_cancelled()
+                if self.replace_existing:  # never risk overwriting a file we could not look at
+                    raise RuntimeError(f"cannot check for an existing {remote_path}: {exc}") from exc
+                remote_adler = None
+            if remote_adler:
+                if self.skip_verified and normalize_adler(local_adler) == normalize_adler(remote_adler):
+                    self._delete_uploaded_source(entry, snapshot, local_adler)
+                    return self._result(rel, remote_path, entry, local_adler, remote_adler, 0, True)
+                if self.replace_existing:
+                    # With the old checksum in the name, a clash can only be with identical content.
+                    replaced = f"{remote_path}.replaced-{time.strftime('%Y%m%d-%H%M%S')}-{normalize_adler(remote_adler)}"
+                elif not self.can_delete:
+                    raise RuntimeError(
+                        f"{remote_path} already exists on dCache (adler32 {remote_adler}, local {local_adler}) and "
+                        "the macaroon does not allow overwriting; nothing uploaded. If the local file is the right "
+                        "one, use --replace-existing (the old file is renamed, not deleted)")
+                else:
+                    LOG.warning("overwriting %s: existing file differs (adler32 %s, local %s)",
+                                remote_path, remote_adler, local_adler)
 
         last_error = None
         for attempt in range(self.max_retries + 1):
@@ -3618,20 +3651,25 @@ class Transferer:
                 # Once promotion starts, retain any remaining verified temporary
                 # copy on failure so it can be recovered even if MOVE was partial.
                 preserve_temporary = True
-                self._rclone_moveto(f"{self.remote}:{temporary}", f"{self.remote}:{remote_path}")
+                if replaced:
+                    self._promote_keeping_existing(temporary, remote_path, replaced)
+                else:
+                    self._rclone_moveto(f"{self.remote}:{temporary}", f"{self.remote}:{remote_path}")
                 promoted = True
                 remote_adler = self._remote_adler(remote_path)
                 if normalize_adler(local_adler) != normalize_adler(remote_adler):
                     raise RuntimeError(f"checksum mismatch after promotion for {rel}; source retained")
                 self._delete_uploaded_source(entry, snapshot, local_adler)
-                return self._result(rel, remote_path, entry, local_adler, remote_adler, attempt + 1, False)
+                result = self._result(rel, remote_path, entry, local_adler, remote_adler, attempt + 1, False)
+                return dict(result, replaced=replaced)
             except (SourceChangedError, TransferCancelled):
                 raise
             except Exception as exc:
                 last_error = exc
                 if preserve_temporary:
                     raise RuntimeError(f"promotion/verification failed for {rel}; source retained; "
-                                       f"check {self.remote}:{temporary} and {self.remote}:{remote_path}: {exc}") from exc
+                                       f"check {self.remote}:{temporary} and {self.remote}:{remote_path}"
+                                       f"{f' and {self.remote}:{replaced}' if replaced else ''}: {exc}") from exc
                 detail = (getattr(exc, "stderr", None) or "").strip().splitlines()[-1:]
                 LOG.warning("transfer failed %s: %s%s (attempt %d/%d)", rel, exc,
                             f" [{detail[0]}]" if detail else "", attempt + 1, self.max_retries + 1)
@@ -3644,6 +3682,35 @@ class Transferer:
             if attempt < self.max_retries and self.cancel_event.wait(self.retry_wait):
                 raise TransferCancelled("transfer cancelled")
         raise RuntimeError(f"upload failed for {rel}: {last_error}") from last_error
+
+    def _promote_keeping_existing(self, temporary: str, remote_path: str, replaced: str) -> None:
+        """Rename the existing file to ``replaced``, then the verified upload to ``remote_path``.
+
+        Not cancellable, so Ctrl-C does not leave the final name empty between the two renames.
+        If either rename fails, the existing file is put back when its name is free.
+        """
+        final, aside = f"{self.remote}:{remote_path}", f"{self.remote}:{replaced}"
+        try:
+            self._rclone_moveto(final, aside, cancellable=False)
+            self._rclone_moveto(f"{self.remote}:{temporary}", final, cancellable=False)
+        except Exception:
+            try:
+                # A failed rename may still have happened; never move over a file.
+                if not self._remote_exists(remote_path) and self._remote_exists(replaced):
+                    self._rclone_moveto(aside, final, cancellable=False)
+                    LOG.warning("replacing %s failed; the existing file was put back", remote_path)
+            except Exception as exc:
+                LOG.error("could not put the existing file back; it is at %s: %s", aside, exc)
+            raise
+
+    def _remote_exists(self, remote_path: str) -> bool:
+        try:
+            _rclone_stat(self.rclone_config, self.remote, remote_path)
+        except subprocess.CalledProcessError as exc:
+            if _rclone_lsjson_reports_missing_path(exc):
+                return False
+            raise
+        return True
 
     # -- download (dCache → local) -----------------------------------------
 
@@ -4136,11 +4203,12 @@ class Transferer:
             raise RuntimeError(f"curl upload of {local_path.name} incomplete: HTTP {code}, "
                                f"{uploaded} of {size} bytes sent")
 
-    def _rclone_moveto(self, src: str, dst: str):
+    def _rclone_moveto(self, src: str, dst: str, *, cancellable: bool = True):
         # Let WebDAV's MOVE Overwrite:T replace the target. With a checked
         # destination, rclone deletes it before attempting the server-side MOVE.
         run_command(["rclone", "--config", str(self.rclone_config), "-v", "--timeout", self.copy_timeout,
-                     "--ignore-times", "--no-check-dest", "moveto", src, dst], timeout=None, cancel_event=self.cancel_event)
+                     "--ignore-times", "--no-check-dest", "moveto", src, dst], timeout=None,
+                    cancel_event=self.cancel_event if cancellable else None)
 
     def _rclone_deletefile(self, target: str):
         run_command(["rclone", "--config", str(self.rclone_config), "-v", "deletefile", target],
@@ -4603,6 +4671,9 @@ def _handle_failed_result(entry: dict, exc: BaseException, progress: Progress, b
 
 
 def _handle_completed_result(result: dict, entry: dict, progress: Progress, bar: ProgressBar):
+    if result.get("replaced"):
+        with progress.lock:
+            progress.replaced.append((result["rel"], result["replaced"]))
     skipped = result.get("skipped", False)
     stage_key = entry.get("remote_path")
     if isinstance(stage_key, str):
@@ -5146,6 +5217,9 @@ def build_parser(*, prog: str = "dcache_cp", delete_source: bool = False) -> arg
     p.add_argument("--dry-run", action="store_true", help="Show planned transfers without copying")
     p.add_argument("--no-skip-verified", dest="skip_verified", action="store_false", default=True,
                     help=f"Re-{action} even if checksum already matches (default: skip verified)")
+    p.add_argument("--replace-existing", action="store_true",
+                    help="Upload only: if a different file already exists, rename it to "
+                         "<name>.replaced-<time>-<adler32> instead of overwriting it or failing")
     p.add_argument("--workers", type=int, default=4, help="Concurrent transfer threads (default: 4)")
     p.add_argument("--max-retries", type=int, default=3, help="Max retries on checksum mismatch (default: 3)")
     p.add_argument("--retry-wait", type=int, default=60, help="Seconds between retries (default: 60)")
@@ -5308,6 +5382,12 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
         if delete_source:
             LOG.error("--literal-file-list is not supported for download moves")
             return 1
+
+    if args.replace_existing:
+        if direction != "upload":
+            LOG.error("--replace-existing is only for uploads"); return 1
+        if not args.skip_verified or args.bundle_small_files:
+            LOG.error("--replace-existing cannot be combined with --no-skip-verified or --bundle-small-files"); return 1
 
     if args.retry_wait < 0 or args.checksum_timeout <= 0 or args.stage_timeout <= 0 or args.stage_poll < 0:
         LOG.error("retry/poll intervals must be >= 0 and checksum/stage timeouts must be > 0")
@@ -5559,6 +5639,7 @@ def main(argv: list[str] | None = None, *, prog: str = "dcache_cp", delete_sourc
         api=api, max_retries=args.max_retries, retry_wait=args.retry_wait,
         copy_timeout=args.copy_timeout, checksum_timeout=args.checksum_timeout,
         skip_verified=args.skip_verified, delete_source=delete_source,
+        can_delete=_macaroon_can_delete(config[remote]), replace_existing=args.replace_existing,
         checksum_client=checksum_client,
     )
 
